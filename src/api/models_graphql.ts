@@ -441,7 +441,7 @@ export class SystemConfigModelReadOnlyGraphQL {
 
   async getUnits(): Promise<string> {
     await this.fetch();
-    return this.unified.getConfig().cfgem;
+    return this.unified.getStatus().cfgem;
   }
 
   async getTempBounds(): Promise<[number, number]> {
@@ -906,7 +906,7 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
       [current_htsp, current_clsp] = processSetpointDeadband(
         htsp !== null ? htsp : current_htsp,
         clsp !== null ? clsp : current_clsp,
-        config.cfgem,
+        status.cfgem,
         htsp === null,  // make clsp sticky if no htsp change
       );
 

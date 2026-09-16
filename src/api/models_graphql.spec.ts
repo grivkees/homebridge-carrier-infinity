@@ -335,6 +335,13 @@ describe('SystemModelGraphQL', () => {
       expect(units).toEqual('F');
     });
 
+    test('getUnits uses the status unit when config disagrees', async () => {
+      const { model, response } = createSystemModel();
+      response.infinitySystems[0].config.cfgem = 'C';
+
+      expect(await model.config.getUnits()).toEqual('F');
+    });
+
     test('getTempBounds returns default bounds', async () => {
       const { model } = createSystemModel();
       const bounds = await model.config.getTempBounds();
@@ -834,6 +841,34 @@ describe('SystemConfigModelGraphQL mutations', () => {
     // = [70, 72] (clsp sticky when htsp is not null)
     expect(Number(input.htsp)).toEqual(70);
     expect(Number(input.clsp)).toEqual(72);
+  });
+
+  test('setZoneActivityManualHold uses the status unit for deadband processing', async () => {
+    const { model } = createSystemModelForMutations();
+    const config = mockSystemConfig();
+    const status = mockSystemStatus();
+    config.cfgem = 'C';
+    status.cfgem = 'F';
+
+    await model.config.setZoneActivityManualHold('1', 70, 70, null);
+    const input = model.config.mutations[0](config, status) as any;
+
+    expect(Number(input.htsp)).toEqual(70);
+    expect(Number(input.clsp)).toEqual(72);
+  });
+
+  test('setZoneActivityManualHold preserves Celsius deadband processing', async () => {
+    const { model } = createSystemModelForMutations();
+    const config = mockSystemConfig();
+    const status = mockSystemStatus();
+    config.cfgem = 'F';
+    status.cfgem = 'C';
+
+    await model.config.setZoneActivityManualHold('1', 20, 20, null);
+    const input = model.config.mutations[0](config, status) as any;
+
+    expect(Number(input.htsp)).toEqual(20);
+    expect(Number(input.clsp)).toEqual(21);
   });
 
   test('setZoneActivityManualHold uses existing fan when none specified', async () => {
