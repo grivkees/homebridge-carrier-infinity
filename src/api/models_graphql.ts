@@ -178,6 +178,14 @@ class UnifiedSystemModelGraphQL extends BaseModelGraphQL {
   protected HASH_IGNORE_KEYS = new Set<string>(['timestamp', 'localTime', 'etag']);
   private last_updated = 0;
 
+  // Config exactly as the Carrier API last returned it. data_object.config is
+  // this plus any locally pending changes (see `overlay`), so HomeKit keeps
+  // showing a change until the API reflects it instead of snapping back (#646).
+  private raw_config?: InfinitySystemConfig;
+
+  // Applies locally pending (sent but not yet confirmed) changes to a config.
+  public overlay?: (config: InfinitySystemConfig) => void;
+
   constructor(
     protected readonly graphql_client: InfinityGraphQLClient,
     public readonly serialNumber: string,
@@ -202,8 +210,9 @@ class UnifiedSystemModelGraphQL extends BaseModelGraphQL {
       throw new Error(`System ${this.serialNumber} not found in GraphQL response`);
     }
 
-    this.data_object = system;
-    const new_hash = this.hashDataObject(system);
+    this.raw_config = system.config;
+    this.data_object = { ...system, config: this.buildDisplayConfig(system.config) };
+    const new_hash = this.hashDataObject(this.data_object);
     this.data_object_hash = new_hash;
 
     // Update timestamp
@@ -220,6 +229,40 @@ class UnifiedSystemModelGraphQL extends BaseModelGraphQL {
       this.events.emit('updated_status');
       this.events.emit('updated_config');
     }
+  }
+
+  private buildDisplayConfig(raw: InfinitySystemConfig): InfinitySystemConfig {
+    if (!this.overlay) {
+      return raw;
+    }
+    const config = JSON.parse(JSON.stringify(raw)) as InfinitySystemConfig;
+    this.overlay(config);
+    return config;
+  }
+
+  /**
+   * Rebuild the displayed config from the last API response plus the current
+   * pending changes, without calling the API. Notifies HomeKit if it changed.
+   */
+  refreshOverlay(): void {
+    if (!this.isDataAvailable || !this.raw_config) {
+      return;
+    }
+    const old_hash = this.data_object_hash;
+    this.data_object = { ...this.data_object, config: this.buildDisplayConfig(this.raw_config) };
+    this.data_object_hash = this.hashDataObject(this.data_object);
+    if (old_hash !== this.data_object_hash) {
+      this.events.emit('updated_config');
+    }
+  }
+
+  // Config exactly as last returned by the API, without pending changes.
+  // Use this to check whether a change has landed.
+  getRawConfig(): InfinitySystemConfig {
+    if (!this.raw_config) {
+      throw new Error('System data not yet available (API has not responded successfully)');
+    }
+    return this.raw_config;
   }
 
   // Direct accessors for internal use by facade models
@@ -641,9 +684,32 @@ export class SystemConfigModelReadOnlyGraphQL {
 /**
  * Config Mutation Interface
  */
+type MutationInput = InfinityConfigInput | InfinityZoneActivityInput | InfinityZoneConfigInput;
+
 interface ConfigMutationGraphQL {
-  (config: InfinitySystemConfig, status: InfinitySystemStatus): InfinityConfigInput | InfinityZoneActivityInput | InfinityZoneConfigInput;
+  (config: InfinitySystemConfig, status: InfinitySystemStatus): MutationInput;
 }
+
+/**
+ * A change that has been queued or sent but not yet confirmed by the API.
+ */
+interface PendingChange {
+  input: MutationInput;
+  // Identifies the settings this change writes; a newer change with the same
+  // key replaces an older one.
+  key: string;
+  // Set while the change is only queued (shown in HomeKit, not yet sent).
+  queuedMutation?: ConfigMutationGraphQL;
+  // API values of the changed fields just before the first send. Used to tell
+  // "not applied yet" (still the old value) from "changed elsewhere".
+  baseline?: Record<string, unknown>;
+  createdAt: number;
+  firstSentAt: number;
+  lastSentAt: number;
+  sends: number;
+}
+
+type ChangeState = 'landed' | 'pending' | 'overridden';
 
 /**
  * System Config Model (Writable) - GraphQL Version
@@ -652,6 +718,21 @@ interface ConfigMutationGraphQL {
  */
 export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
   mutations: ConfigMutationGraphQL[] = [];
+  pending: PendingChange[] = [];
+
+  // Delay before each verification round after a push. The last value repeats.
+  static readonly VERIFY_DELAYS_MS = [5000, 10000, 15000, 30000, 30000, 60000];
+  // Re-send a change the API still has not applied after this long.
+  static readonly RESEND_AFTER_MS = 20 * 1000;
+  // Total sends per change, including the first.
+  static readonly MAX_SENDS = 4;
+  // After the last send, wait this long before giving up.
+  static readonly GIVE_UP_AFTER_MS = 60 * 1000;
+  // Hard limit on how long a change is shown or retried, even if the API is unreachable.
+  static readonly MAX_PENDING_MS = 5 * 60 * 1000;
+
+  private verify_timer?: ReturnType<typeof setTimeout>;
+  private verify_round = 0;
 
   constructor(
     protected readonly unified: UnifiedSystemModelGraphQL,
@@ -660,6 +741,15 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
     private readonly events: EventEmitter,
   ) {
     super(unified, log);
+    this.unified.overlay = (config) => {
+      for (const change of this.pending) {
+        this.applyMutationToLocalConfig(change.input, config);
+      }
+    };
+  }
+
+  private get writeLock(): Mutex {
+    return (this.unified as unknown as { write_lock: Mutex }).write_lock;
   }
 
   // Skip fetching new data when we have a dirty local state
@@ -671,14 +761,17 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
   }
 
   private async push(): Promise<void> {
-    // Emit local mutation event for immediate HK updates
+    // Show queued changes in HomeKit right away. Without this, the
+    // CONFIG_MUTATE listeners read the old config and push the old value
+    // back to HomeKit (#646).
+    this.showQueuedMutations();
     this.events.emit(SUBSCRIPTION.CONFIG_MUTATE);
 
     // Wait a bit to batch mutations
     await new Promise(r => setTimeout(r, 2000));
 
-    // Cancel any pending pushes
-    const write_lock = (this.unified as unknown as { write_lock: Mutex }).write_lock;
+    // Cancel any pending pushes (and any waiting verification round)
+    const write_lock = this.writeLock;
     write_lock.cancel();
 
     try {
@@ -687,45 +780,33 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
           return;
         }
 
-        // Fetch fresh config to ensure we don't overwrite other data
+        // Fetch fresh config to ensure we don't overwrite other data. The
+        // displayed config also includes changes that are still pending, so a
+        // new mutation never undoes an earlier one that has not landed yet.
         await this.unified.forceFreshFetch();
+        const raw = this.unified.getRawConfig();
         const localConfig = JSON.parse(JSON.stringify(this.unified.getConfig()));
         const status = this.unified.getStatus();
 
-        const executedInputs: (InfinityConfigInput | InfinityZoneActivityInput | InfinityZoneConfigInput)[] = [];
         while (this.mutations.length > 0) {
-          const mutation = this.mutations.shift();
-          if (mutation) {
-            const input = mutation(localConfig, status);
-            await this.executeMutation(input);
-            this.applyMutationToLocalConfig(input, localConfig);
-            executedInputs.push(input);
-          }
+          const mutation = this.mutations[0];
+          const input = mutation(localConfig, status);
+          const baseline = this.captureBaseline(input, raw);
+          await this.executeMutation(input);
+          this.mutations.shift();
+          this.applyMutationToLocalConfig(input, localConfig);
+          const now = Date.now();
+          this.pending = this.pending.filter(p => p.queuedMutation !== mutation);
+          this.trackPending({
+            input, baseline, key: this.changeKey(input), createdAt: now, firstSentAt: now, lastSentAt: now, sends: 1,
+          });
         }
 
         this.log.info('... pushing changes complete.');
-
-        // Wait before checking propagation (like the old REST API code)
-        await new Promise(r => setTimeout(r, 5000));
-
-        // If new mutations came in during push, skip the confirmation check
-        // The next push will handle refreshing from remote API state
-        if (this.mutations.length > 0) {
-          return;
-        }
-
-        // Fetch fresh data and verify each mutation's fields landed
-        await this.unified.forceFreshFetch();
-        const actualConfig = this.unified.getConfig();
-
-        if (executedInputs.every(input => this.verifyMutationLanded(input, actualConfig))) {
-          this.log.debug('Successful propagation to carrier api is confirmed.');
-        } else {
-          this.log.warn('Changes do not (yet?) appear to have propagated to the carrier api.');
-        }
       });
     } catch (e) {
       if (e === E_CANCELED) {
+        // A newer push took over and will send these mutations.
         return;
       } else if (e === E_TIMEOUT || e === E_ALREADY_LOCKED) {
         this.log.error(`Deadlock on push ${e}. Report bug: https://bit.ly/3igbU7D`);
@@ -733,7 +814,243 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
         const errorMessage = Axios.isAxiosError(e) ? (e as AxiosError).message : String(e);
         this.log.error('Failed to push updates: ', errorMessage);
       }
+      // Drop the mutations that were not sent and stop showing them. Left in
+      // the queue, they would also block fetch() indefinitely.
+      const unsent = new Set(this.mutations);
+      this.mutations = [];
+      this.pending = this.pending.filter(p => !p.queuedMutation || !unsent.has(p.queuedMutation));
     }
+
+    this.unified.refreshOverlay();
+    this.scheduleVerify(true);
+  }
+
+  /**
+   * Run queued mutations against the cached config and show the result in
+   * HomeKit until the push sends them.
+   */
+  private showQueuedMutations(): void {
+    if (!this.unified.isDataAvailable) {
+      return;
+    }
+    try {
+      // getConfig() already includes every pending change, queued ones too.
+      const config = JSON.parse(JSON.stringify(this.unified.getConfig()));
+      const status = this.unified.getStatus();
+      const now = Date.now();
+      for (const mutation of this.mutations) {
+        if (this.pending.some(p => p.queuedMutation === mutation)) {
+          continue;
+        }
+        const input = mutation(config, status);
+        this.applyMutationToLocalConfig(input, config);
+        this.trackPending({
+          input, key: this.changeKey(input), queuedMutation: mutation, createdAt: now, firstSentAt: now, lastSentAt: now, sends: 0,
+        });
+      }
+    } catch (e) {
+      this.log.debug('Could not show queued changes:', String(e));
+    }
+    this.unified.refreshOverlay();
+  }
+
+  // Add a pending change, replacing any older one for the same settings.
+  private trackPending(change: PendingChange): void {
+    this.pending = this.pending.filter(p => p.key !== change.key);
+    this.pending.push(change);
+  }
+
+  private changeKey(input: MutationInput): string {
+    const fields = Object.keys(input)
+      .filter(k => !SystemConfigModelGraphQL.MUTATION_META_KEYS.has(k))
+      .sort()
+      .join(',');
+    const zone = 'zoneId' in input ? input.zoneId : '';
+    const activity = 'activityType' in input ? input.activityType : '';
+    return `${zone}/${activity}/${fields}`;
+  }
+
+  // Record the API's current values of the fields an input changes.
+  private captureBaseline(input: MutationInput, raw: InfinitySystemConfig): Record<string, unknown> {
+    const target = this.resolveMutationTarget(input, raw) || {};
+    const baseline: Record<string, unknown> = {};
+    for (const key of Object.keys(input)) {
+      if (!SystemConfigModelGraphQL.MUTATION_META_KEYS.has(key)) {
+        const value = target[key];
+        baseline[key] = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+      }
+    }
+    return baseline;
+  }
+
+  private scheduleVerify(reset = false): void {
+    if (reset) {
+      this.verify_round = 0;
+    }
+    if (this.verify_timer) {
+      clearTimeout(this.verify_timer);
+      this.verify_timer = undefined;
+    }
+    if (!this.pending.some(p => p.baseline !== undefined)) {
+      return;
+    }
+    const delays = SystemConfigModelGraphQL.VERIFY_DELAYS_MS;
+    const delay = delays[Math.min(this.verify_round, delays.length - 1)];
+    this.verify_round++;
+    this.verify_timer = setTimeout(() => {
+      this.verify_timer = undefined;
+      this.verifyPending();
+    }, delay);
+  }
+
+  /**
+   * Check sent changes against the API. Confirmed changes are dropped. A
+   * change the API still shows with the old value is re-sent, up to
+   * MAX_SENDS times. A change the API shows with some other value was made
+   * elsewhere (thermostat, Carrier app), so it is not re-sent.
+   */
+  private async verifyPending(): Promise<void> {
+    const now = Date.now();
+    for (const change of [...this.pending]) {
+      if (now - change.createdAt > SystemConfigModelGraphQL.MAX_PENDING_MS) {
+        this.dropPending(change);
+        this.log.error(
+          `Gave up on a change after ${Math.round((now - change.createdAt) / 1000)}s` +
+          ` without confirmation from the Carrier API: ${this.describeInput(change.input)}`,
+        );
+      }
+    }
+
+    try {
+      await this.writeLock.runExclusive(async () => {
+        if (!this.pending.some(p => p.baseline !== undefined)) {
+          return;
+        }
+        await this.unified.forceFreshFetch();
+        const raw = this.unified.getRawConfig();
+        for (const change of [...this.pending]) {
+          if (change.baseline === undefined) {
+            continue;  // queued, not sent yet
+          }
+          const now = Date.now();
+          const age = Math.round((now - change.firstSentAt) / 1000);
+          const state = this.changeState(change, raw);
+          if (state === 'landed') {
+            this.dropPending(change);
+            if (change.sends > 1) {
+              this.log.info(`Change confirmed by the Carrier API after ${age}s and ${change.sends} sends.`);
+            } else {
+              this.log.debug(`Change confirmed by the Carrier API after ${age}s.`);
+            }
+          } else if (state === 'overridden') {
+            this.dropPending(change);
+            this.log.warn(
+              `A different value was set elsewhere (thermostat or Carrier app) ${age}s after this change;` +
+              ` not re-sending it: ${this.describeInput(change.input)}`,
+            );
+          } else if (now - change.lastSentAt >= SystemConfigModelGraphQL.RESEND_AFTER_MS) {
+            if (change.sends < SystemConfigModelGraphQL.MAX_SENDS) {
+              change.sends++;
+              this.log.warn(
+                `The Carrier API has not applied a change after ${age}s; re-sending` +
+                ` (attempt ${change.sends}/${SystemConfigModelGraphQL.MAX_SENDS}): ${this.describeInput(change.input)}`,
+              );
+              await this.executeMutation(change.input);
+              change.lastSentAt = Date.now();
+            } else if (now - change.lastSentAt >= SystemConfigModelGraphQL.GIVE_UP_AFTER_MS) {
+              this.dropPending(change);
+              this.log.error(
+                `The Carrier API did not apply a change after ${age}s and ${change.sends} sends;` +
+                ` giving up: ${this.describeInput(change.input)}`,
+              );
+            }
+          }
+        }
+      });
+    } catch (e) {
+      if (e !== E_CANCELED) {
+        const errorMessage = Axios.isAxiosError(e) ? (e as AxiosError).message : String(e);
+        this.log.error('Failed to verify pending changes: ', errorMessage);
+      }
+    }
+
+    this.unified.refreshOverlay();
+    this.scheduleVerify();
+  }
+
+  private dropPending(change: PendingChange): void {
+    this.pending = this.pending.filter(p => p !== change);
+  }
+
+  private changeState(change: PendingChange, raw: InfinitySystemConfig): ChangeState {
+    const target = this.resolveMutationTarget(change.input, raw);
+    if (!target) {
+      return 'overridden';
+    }
+    const baseline = change.baseline || {};
+    let landed = true;
+    for (const [key, expected] of Object.entries(change.input)) {
+      if (SystemConfigModelGraphQL.MUTATION_META_KEYS.has(key) || expected === undefined) {
+        continue;
+      }
+      const pairs: [unknown, unknown, unknown][] = [];
+      if (typeof expected === 'object' && expected !== null) {
+        // Nested objects (e.g. humidityHome): check each sub-field
+        const actualObj = (target[key] || {}) as Record<string, unknown>;
+        const baseObj = (baseline[key] || {}) as Record<string, unknown>;
+        for (const [subKey, subExpected] of Object.entries(expected as Record<string, unknown>)) {
+          if (subExpected !== undefined) {
+            pairs.push([subExpected, actualObj[subKey], baseObj[subKey]]);
+          }
+        }
+      } else {
+        pairs.push([expected, target[key], baseline[key]]);
+      }
+      for (const [exp, actual, base] of pairs) {
+        if (this.valuesMatch(exp, actual) || (key === 'otmr' && SystemConfigModelGraphQL.otmrMatches(exp, actual))) {
+          continue;
+        }
+        if (!this.valuesMatch(base, actual)) {
+          return 'overridden';
+        }
+        landed = false;
+      }
+    }
+    return landed ? 'landed' : 'pending';
+  }
+
+  /**
+   * The API stores a hold end time (otmr) rounded down to the quarter hour:
+   * a hold sent as "18:41" comes back as "18:30". Treat that as a match.
+   */
+  static otmrMatches(expected: unknown, actual: unknown): boolean {
+    const toMinutes = (value: unknown): number | null => {
+      const match = /^(\d{1,2}):(\d{2})$/.exec(String(value ?? ''));
+      return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+    };
+    const exp = toMinutes(expected);
+    const act = toMinutes(actual);
+    if (exp === null || act === null) {
+      return false;
+    }
+    const minutesEarlier = (exp - act + 24 * 60) % (24 * 60);
+    return minutesEarlier < 15 && act % 15 === 0;
+  }
+
+  private describeInput(input: MutationInput): string {
+    const parts: string[] = [];
+    if ('zoneId' in input) {
+      parts.push(`zone ${input.zoneId}`);
+    }
+    if ('activityType' in input) {
+      parts.push(`${input.activityType} activity`);
+    }
+    for (const [key, value] of Object.entries(input)) {
+      if (!SystemConfigModelGraphQL.MUTATION_META_KEYS.has(key) && value !== undefined) {
+        parts.push(`${key}=${typeof value === 'object' && value !== null ? JSON.stringify(value) : value}`);
+      }
+    }
+    return parts.join(' ');
   }
 
   private async executeMutation(input: any): Promise<void> {
@@ -802,32 +1119,6 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
         target[key] = value;
       }
     }
-  }
-
-  /**
-   * Verify that a mutation's fields are reflected in the actual config,
-   * using numeric comparison for values like "68.0" vs "68".
-   */
-  private verifyMutationLanded(
-    input: InfinityConfigInput | InfinityZoneActivityInput | InfinityZoneConfigInput,
-    config: InfinitySystemConfig,
-  ): boolean {
-    const target = this.resolveMutationTarget(input, config);
-    if (!target) return false;
-    for (const [key, expected] of Object.entries(input)) {
-      if (SystemConfigModelGraphQL.MUTATION_META_KEYS.has(key) || expected === undefined) continue;
-      const actual = target[key];
-      if (typeof expected === 'object' && expected !== null) {
-        // Nested objects (e.g. humidityHome): check each sub-field
-        const actualObj = (actual || {}) as Record<string, unknown>;
-        for (const [subKey, subExpected] of Object.entries(expected as Record<string, unknown>)) {
-          if (subExpected !== undefined && !this.valuesMatch(subExpected, actualObj[subKey])) return false;
-        }
-      } else if (!this.valuesMatch(expected, actual)) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private valuesMatch(expected: unknown, actual: unknown): boolean {
