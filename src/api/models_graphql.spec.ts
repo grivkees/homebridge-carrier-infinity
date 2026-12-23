@@ -14,6 +14,7 @@ import {
 } from '../__mocks__/graphql_fixtures';
 import {
   LocationsModelGraphQL,
+  SystemConfigModelGraphQL,
   SystemModelGraphQL,
 } from './models_graphql';
 import { ACTIVITY, STATUS, SYSTEM_MODE } from './constants';
@@ -1156,5 +1157,272 @@ describe('zone 2 operations', () => {
     expect(input.serial).toEqual('ABC123DEF456');
     expect(input.zoneId).toEqual('2');
     expect(input.activityType).toEqual(ACTIVITY.MANUAL);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pending changes: optimistic display, verification and re-send (#646)
+// ---------------------------------------------------------------------------
+
+describe('pending changes', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const zone1 = (r: any) => r.infinitySystems[0].config.zones[0];
+  const manual1 = (r: any) => zone1(r).activities.find((a: any) => a.type === ACTIVITY.MANUAL);
+
+  // A client whose API keeps returning `remote` until a test changes it.
+  function setup() {
+    let remote: any = mockGetInfinitySystemsResponse();
+    const client = mockGraphQLClient();
+    client.query.mockImplementation(async () => JSON.parse(JSON.stringify(remote)));
+    client.mutate.mockResolvedValue({ result: { etag: 'new' } });
+    const model = new SystemModelGraphQL(client, 'ABC123DEF456');
+    const setRemote = (change: (r: any) => void) => {
+      const next = JSON.parse(JSON.stringify(remote));
+      change(next);
+      remote = next;
+    };
+    // What a successful setZoneActivityManualHold('1', ...) looks like once the API applies it.
+    const applyManualHold = (htsp: string, clsp = '74.0', otmr = '16:00') => setRemote(r => {
+      manual1(r).htsp = htsp;
+      manual1(r).clsp = clsp;
+      zone1(r).hold = STATUS.ON;
+      zone1(r).holdActivity = ACTIVITY.MANUAL;
+      zone1(r).otmr = otmr;
+    });
+    const logged = (level: string, text: string) =>
+      client.log.log.mock.calls.some((c: any[]) => c[0] === level && String(c[1]).includes(text));
+    const activitySends = () => client.mutate.mock.calls
+      .map((c: any[]) => c[1].input)
+      .filter((i: any) => i.activityType === ACTIVITY.MANUAL);
+    return { model, client, setRemote, applyManualHold, logged, activitySends };
+  }
+
+  // Let the 2s batching delay pass and the push run.
+  const flushPush = () => jest.advanceTimersByTimeAsync(2000);
+
+  test('a queued change shows in HomeKit right away instead of the old value', async () => {
+    const { model } = setup();
+    await model.config.fetch();
+    const updates: number[] = [];
+    model.events.on('mutate_config', async () => {
+      updates.push(await model.config.getZoneActivityHeatSetpoint('1', await model.config.getZoneActivity('1')));
+    });
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await Promise.resolve();
+
+    expect(await model.config.getZoneActivity('1')).toBe(ACTIVITY.MANUAL);
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(70);
+    expect(updates).toEqual([70]);
+  });
+
+  test('the change keeps showing after the push while the API still has the old value', async () => {
+    const { model } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    await model.config.fetch();
+
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(70);
+  });
+
+  test('a change the API applies is confirmed and not re-sent', async () => {
+    const { model, client, applyManualHold, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    expect(client.mutate).toHaveBeenCalledTimes(2);
+
+    applyManualHold('70');
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(model.config.pending).toHaveLength(0);
+
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(client.mutate).toHaveBeenCalledTimes(2);
+    expect(logged('warn', '')).toBe(false);
+    expect(logged('error', '')).toBe(false);
+  });
+
+  test('a change the API applies late is confirmed after a re-send', async () => {
+    const { model, client, applyManualHold, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    // Checks at +5s and +15s see the old value; at +30s the change is re-sent.
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(client.mutate).toHaveBeenCalledTimes(4);
+    expect(client.mutate.mock.calls[2][1]).toEqual(client.mutate.mock.calls[0][1]);
+    expect(client.mutate.mock.calls[3][1]).toEqual(client.mutate.mock.calls[1][1]);
+    expect(logged('warn', 're-sending (attempt 2/4)')).toBe(true);
+
+    applyManualHold('70');
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(model.config.pending).toHaveLength(0);
+    expect(logged('info', 'confirmed by the Carrier API after')).toBe(true);
+    expect(client.mutate).toHaveBeenCalledTimes(4);
+  });
+
+  test('a change the API never applies is re-sent up to MAX_SENDS times, then dropped', async () => {
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    // 2 mutations (setpoints + hold) x 4 sends each
+    expect(client.mutate).toHaveBeenCalledTimes(8);
+    expect(logged('error', 'giving up')).toBe(true);
+    expect(model.config.pending).toHaveLength(0);
+    // HomeKit now shows what the API really has.
+    expect(await model.config.getZoneActivity('1')).not.toBe(ACTIVITY.MANUAL);
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(68);
+  });
+
+  test('a hold end time the API rounds down to the quarter hour counts as applied', async () => {
+    const { model, client, applyManualHold, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '18:41');
+    await flushPush();
+    applyManualHold('70', '74', '18:30');
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    expect(model.config.pending).toHaveLength(0);
+    expect(client.mutate).toHaveBeenCalledTimes(2);
+    expect(logged('warn', '')).toBe(false);
+    expect(logged('error', '')).toBe(false);
+  });
+
+  test.each([
+    ['18:41', '18:30', true],
+    ['18:30', '18:30', true],
+    ['18:44', '18:30', true],
+    ['18:45', '18:30', false],
+    ['00:05', '00:00', true],
+    ['00:05', '23:45', false],
+    ['18:41', '18:35', false],
+    ['18:41', '18:45', false],
+    ['02:00', '2:0', true],
+    ['09:05', '9:5', true],
+    ['18:44', '18:44', true],
+    ['02:10', '2:0', true],
+    ['02:00', '2:15', false],
+    ['02:00', '2:60', false],
+    ['', null, false],
+  ])('otmrMatches(%p, %p) is %p', (expected, actual, result) => {
+    expect(SystemConfigModelGraphQL.otmrMatches(expected, actual)).toBe(result);
+  });
+
+  test('a value set elsewhere (thermostat or app) is not overwritten by a re-send', async () => {
+    const { model, client, applyManualHold, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    // Someone sets 66 at the wall before our change lands.
+    applyManualHold('66', '74', '10:15');
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    expect(client.mutate).toHaveBeenCalledTimes(2);
+    expect(logged('warn', 'set elsewhere')).toBe(true);
+    expect(model.config.pending).toHaveLength(0);
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(66);
+  });
+
+  test('a newer change replaces an older one that has not landed', async () => {
+    const { model, applyManualHold, activitySends } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    await model.config.setZoneActivityManualHold('1', null, 72, '16:00');
+    await flushPush();
+    expect(model.config.pending.filter(p => 'activityType' in p.input)).toHaveLength(1);
+
+    applyManualHold('72');
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    expect(activitySends().map((i: any) => i.htsp)).toEqual(['70.0', '72.0']);
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(72);
+  });
+
+  test('a new change is computed on top of a pending one, not the stale API value', async () => {
+    const { model, activitySends } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    // The API has not applied htsp=70 yet when the cool setpoint changes.
+    await model.config.setZoneActivityManualHold('1', 80, null, '16:00');
+    await flushPush();
+
+    const sends = activitySends();
+    expect(sends[1]).toMatchObject({ htsp: '70.0', clsp: '80.0' });
+  });
+
+  test('a failed push drops unsent changes so fetches are not blocked', async () => {
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+    client.mutate.mockRejectedValueOnce(new Error('network down'));
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+
+    expect(logged('error', 'Failed to push updates')).toBe(true);
+    expect(model.config.mutations).toHaveLength(0);
+    expect(model.config.pending).toHaveLength(0);
+    const queries = client.query.mock.calls.length;
+    await model.config.fetch();
+    expect(client.query.mock.calls.length).toBe(queries + 1);
+    expect(await model.config.getZoneActivityHeatSetpoint('1', ACTIVITY.MANUAL)).toBe(68);
+  });
+
+  test('pending changes are dropped after MAX_PENDING_MS even if the API is unreachable', async () => {
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    client.query.mockRejectedValue(new Error('network down'));
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    expect(model.config.pending).toHaveLength(0);
+    expect(logged('error', 'Gave up on a change')).toBe(true);
+  });
+
+  test('changes to both zones in one scene are tracked and confirmed separately', async () => {
+    const { model, client, setRemote } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await model.config.setZoneActivityManualHold('2', null, 69, '16:00');
+    await flushPush();
+    expect(client.mutate).toHaveBeenCalledTimes(4);
+    expect(model.config.pending).toHaveLength(4);
+
+    // Only zone 2 lands.
+    setRemote(r => {
+      const z2 = r.infinitySystems[0].config.zones[1];
+      z2.activities.find((a: any) => a.type === ACTIVITY.MANUAL).htsp = '69';
+      z2.hold = STATUS.ON;
+      z2.holdActivity = ACTIVITY.MANUAL;
+      z2.otmr = '16:00';
+    });
+    await jest.advanceTimersByTimeAsync(30000);
+
+    const resent = client.mutate.mock.calls.slice(4).map((c: any[]) => c[1].input.zoneId);
+    expect(resent.length).toBeGreaterThan(0);
+    expect(resent.every((z: string) => z === '1')).toBe(true);
   });
 });
