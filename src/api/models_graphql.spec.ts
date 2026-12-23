@@ -1313,6 +1313,12 @@ describe('pending changes', () => {
     ['00:05', '23:45', false],
     ['18:41', '18:35', false],
     ['18:41', '18:45', false],
+    ['02:00', '2:0', true],
+    ['09:05', '9:5', true],
+    ['18:44', '18:44', true],
+    ['02:10', '2:0', true],
+    ['02:00', '2:15', false],
+    ['02:00', '2:60', false],
     ['', null, false],
   ])('otmrMatches(%p, %p) is %p', (expected, actual, result) => {
     expect(SystemConfigModelGraphQL.otmrMatches(expected, actual)).toBe(result);

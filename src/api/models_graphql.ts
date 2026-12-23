@@ -1021,12 +1021,13 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
 
   /**
    * The API stores a hold end time (otmr) rounded down to the quarter hour:
-   * a hold sent as "18:41" comes back as "18:30". Treat that as a match.
+   * a hold sent as "18:41" comes back as "18:30". It also drops zero
+   * padding: "02:00" comes back as "2:0". Treat both as a match.
    */
   static otmrMatches(expected: unknown, actual: unknown): boolean {
     const toMinutes = (value: unknown): number | null => {
-      const match = /^(\d{1,2}):(\d{2})$/.exec(String(value ?? ''));
-      return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+      const match = /^(\d{1,2}):(\d{1,2})$/.exec(String(value ?? ''));
+      return match && Number(match[2]) < 60 ? Number(match[1]) * 60 + Number(match[2]) : null;
     };
     const exp = toMinutes(expected);
     const act = toMinutes(actual);
@@ -1034,7 +1035,7 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
       return false;
     }
     const minutesEarlier = (exp - act + 24 * 60) % (24 * 60);
-    return minutesEarlier < 15 && act % 15 === 0;
+    return minutesEarlier === 0 || (minutesEarlier < 15 && act % 15 === 0);
   }
 
   private describeInput(input: MutationInput): string {
