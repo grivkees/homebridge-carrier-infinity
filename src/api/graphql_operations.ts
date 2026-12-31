@@ -28,6 +28,30 @@ export const ASSISTED_LOGIN = `
 `;
 
 /**
+ * Token refresh mutation (no auth required)
+ *
+ * Carrier's GraphQL service forwards the refresh to whichever identity
+ * provider issued the account's tokens (Okta or Microsoft Entra External ID),
+ * so this works for both. Calling Okta's token endpoint directly fails for
+ * accounts that moved to Entra (#641).
+ */
+export const FETCH_ACCESS_TOKEN = `
+  mutation fetchAccessToken($input: FetchAccessTokenInput!) {
+    fetchAccessToken(input: $input) {
+      success
+      errorMessage
+      data {
+        token_type
+        expires_in
+        access_token
+        scope
+        refresh_token
+      }
+    }
+  }
+`;
+
+/**
  * User information query - fetches user profile and location data
  * Used to discover systems associated with a user account
  */

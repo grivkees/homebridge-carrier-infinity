@@ -35,6 +35,14 @@ export interface AssistedLoginResponse {
   };
 }
 
+export interface FetchAccessTokenResponse {
+  fetchAccessToken: {
+    success: boolean;
+    errorMessage: string | null;
+    data: AssistedLoginData | null;
+  };
+}
+
 /**
  * Humidity configuration input for mutations
  */

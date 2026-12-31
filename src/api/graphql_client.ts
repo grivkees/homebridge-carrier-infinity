@@ -8,14 +8,13 @@
 import {
   INFINITY_GRAPHQL_ENDPOINT,
   INFINITY_GRAPHQL_NO_AUTH_ENDPOINT,
-  INFINITY_OAUTH_TOKEN_ENDPOINT,
-  INFINITY_OAUTH_CLIENT_ID,
 } from '../settings';
-import { OAuth2Headers, OAuth2RefreshResponse } from './oauth2';
-import { ASSISTED_LOGIN } from './graphql_operations';
+import { OAuth2Headers } from './oauth2';
+import { ASSISTED_LOGIN, FETCH_ACCESS_TOKEN } from './graphql_operations';
 import {
   AssistedLoginInput,
   AssistedLoginResponse,
+  FetchAccessTokenResponse,
   GraphQLResponse,
   GraphQLError,
 } from './interface_graphql_mutations';
@@ -167,11 +166,11 @@ export class InfinityGraphQLClient {
     // If we have a refresh token, try Okta first
     if (this.refresh_token) {
       try {
-        await this.refreshTokenViaOkta();
+        await this.refreshTokenViaCarrier();
         this.log.info('Completed login / token refresh successfully.');
         return;
       } catch (error) {
-        this.log.warn('Okta token refresh failed, falling back to assistedLogin:', error);
+        this.log.warn('Token refresh failed, falling back to assistedLogin:', error instanceof Error ? error.message : String(error));
         // Fall through to assistedLogin
       }
     }
@@ -190,39 +189,33 @@ export class InfinityGraphQLClient {
   }
 
   /**
-   * Refresh token via Okta OAuth2 endpoint
+   * Refresh token via Carrier's fetchAccessToken mutation.
+   *
+   * Entra rotates the refresh token on each use; Okta keeps it. Keep the old
+   * one when none is returned.
    */
-  private async refreshTokenViaOkta(): Promise<void> {
-    const response = await Axios.post<OAuth2RefreshResponse>(
-      INFINITY_OAUTH_TOKEN_ENDPOINT,
-      {
-        client_id: INFINITY_OAUTH_CLIENT_ID,
-        grant_type: 'refresh_token',
-        refresh_token: this.refresh_token,
-        scope: 'offline_access',
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      },
-    );
+  private async refreshTokenViaCarrier(): Promise<void> {
+    const response = await this.axiosNoAuth.post<GraphQLResponse<FetchAccessTokenResponse>>('', {
+      query: FETCH_ACCESS_TOKEN,
+      variables: { input: { username: this.username, refreshToken: this.refresh_token } },
+    });
 
-    if (response.data.access_token) {
-      this.access_token = response.data.access_token;
-      this.token_type = response.data.token_type;
-      this.token_expires_in = response.data.expires_in;
-      this.token_acquired_at = Date.now() / 1000;
-
-      // Okta may return a new refresh token
-      if (response.data.refresh_token) {
-        this.refresh_token = response.data.refresh_token;
-      }
-
-      this.log.debug('Token refreshed via Okta endpoint.');
-    } else {
-      throw new Error('Okta token refresh did not return access_token.');
+    if (response.data.errors && response.data.errors.length > 0) {
+      throw new Error(`GraphQL errors during token refresh: ${response.data.errors.map(e => e.message).join(', ')}`);
     }
+    const result = response.data.data?.fetchAccessToken;
+    if (!result || !result.success || !result.data?.access_token) {
+      throw new Error(`fetchAccessToken failed: ${result?.errorMessage || 'no access token returned'}`);
+    }
+
+    this.access_token = result.data.access_token;
+    this.token_type = result.data.token_type;
+    this.token_expires_in = result.data.expires_in;
+    this.token_acquired_at = Date.now() / 1000;
+    if (result.data.refresh_token) {
+      this.refresh_token = result.data.refresh_token;
+    }
+    this.log.debug('Token refreshed via fetchAccessToken.');
   }
 
   /**

@@ -17,8 +17,8 @@ jest.mock('typescript-retry-decorator', () => ({
   BackOffPolicy: { ExponentialBackOffPolicy: 'ExponentialBackOffPolicy' },
 }));
 
-// Axios mock: two create() calls per constructor (auth then no-auth),
-// plus a static Axios.post used by refreshTokenViaOkta().
+// Axios mock: two create() calls per constructor (auth then no-auth).
+// Login and token refresh both go through the no-auth instance.
 const mockAuthPost = jest.fn();
 const mockNoAuthPost = jest.fn();
 const mockAxiosPost = jest.fn();
@@ -86,17 +86,41 @@ function makeLoginResponse(token = 'test-access-token', refresh = 'test-refresh-
   };
 }
 
-function makeOktaRefreshResponse(token = 'refreshed-access-token', refresh?: string) {
+function makeRefreshResponse(token = 'refreshed-access-token', refresh?: string, expiresIn = 3600) {
   return {
     data: {
-      token_type: 'Bearer',
-      expires_in: 3600,
-      access_token: token,
-      scope: 'offline_access',
-      ...(refresh ? { refresh_token: refresh } : {}),
+      data: {
+        fetchAccessToken: {
+          success: true,
+          errorMessage: null,
+          data: {
+            token_type: 'Bearer',
+            expires_in: expiresIn,
+            access_token: token,
+            scope: 'offline_access',
+            ...(refresh ? { refresh_token: refresh } : {}),
+          },
+        },
+      },
     },
   };
 }
+
+function expiringLogin(token: string, refresh: string) {
+  const response = makeLoginResponse(token, refresh);
+  response.data.data.assistedLogin.data.expires_in = 1; // expire at once
+  return response;
+}
+
+const expire = () => new Promise(resolve => setTimeout(resolve, 10));
+
+const refreshCall = (refreshToken: string) => [
+  '',
+  expect.objectContaining({
+    query: expect.stringContaining('fetchAccessToken'),
+    variables: { input: { username: 'user', refreshToken } },
+  }),
+];
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -174,119 +198,64 @@ describe('Auth flow integration', () => {
   // Token refresh flow
   // -----------------------------------------------------------------------
   describe('token refresh flow', () => {
-    test('uses Okta refresh when refresh token available and token expired', async () => {
-      // First login sets refresh_token with short expiration
-      const loginResponse = makeLoginResponse('initial-token', 'initial-refresh');
-      // Override expires_in to make token expire quickly
-      loginResponse.data.data.assistedLogin.data.expires_in = 1; // 1 second
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('refreshes through fetchAccessToken when the token expired', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('initial-token', 'initial-refresh'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for token to expire (plus buffer)
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Second call: token expired, so Okta path is taken
-      mockAxiosPost.mockResolvedValueOnce(makeOktaRefreshResponse('refreshed-token'));
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('refreshed-token'));
       await client.refreshToken();
 
-      expect(mockAxiosPost).toHaveBeenCalledTimes(1);
-      expect(mockAxiosPost).toHaveBeenCalledWith(
-        expect.stringContaining('token'),
-        expect.objectContaining({
-          grant_type: 'refresh_token',
-          refresh_token: 'initial-refresh',
-        }),
-        expect.any(Object),
-      );
+      expect(mockNoAuthPost).toHaveBeenCalledTimes(2);
+      expect(mockNoAuthPost).toHaveBeenLastCalledWith(...refreshCall('initial-refresh'));
+      expect(mockAxiosPost).not.toHaveBeenCalled(); // no direct Okta call (#641)
     });
 
-    test('updates access token after Okta refresh', async () => {
-      const loginResponse = makeLoginResponse('old-token', 'old-refresh');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1; // 1 second
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('updates access token after refresh', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('old-token', 'old-refresh'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Okta returns a new token
-      mockAxiosPost.mockResolvedValueOnce(makeOktaRefreshResponse('new-token'));
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('new-token'));
       await client.refreshToken();
 
-      // Interceptor should now inject the updated token
       const config = { headers: {} } as any;
       capturedRequestInterceptor(config);
       expect(config.headers['Authorization']).toBe('Bearer new-token');
     });
 
-    test('updates refresh token when Okta returns one', async () => {
-      const loginResponse = makeLoginResponse('tok1', 'ref1');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('uses the rotated refresh token next time', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('tok1', 'ref1'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('tok2', 'ref2', 1));
+      await client.refreshToken();
+      await expire();
 
-      // Okta returns a rotated refresh token
-      const oktaResponse1 = makeOktaRefreshResponse('tok2', 'ref2');
-      oktaResponse1.data.expires_in = 1;
-      mockAxiosPost.mockResolvedValueOnce(oktaResponse1);
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('tok3'));
       await client.refreshToken();
 
-      // Wait for expiration again
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Third refresh should send the rotated refresh token
-      mockAxiosPost.mockResolvedValueOnce(makeOktaRefreshResponse('tok3'));
-      await client.refreshToken();
-
-      expect(mockAxiosPost).toHaveBeenLastCalledWith(
-        expect.stringContaining('token'),
-        expect.objectContaining({
-          refresh_token: 'ref2',
-        }),
-        expect.any(Object),
-      );
+      expect(mockNoAuthPost).toHaveBeenLastCalledWith(...refreshCall('ref2'));
     });
 
-    test('keeps old refresh token when Okta omits it', async () => {
-      const loginResponse = makeLoginResponse('tok1', 'original-refresh');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('keeps the old refresh token when none is returned', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('tok1', 'original-refresh'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('tok2', undefined, 1));
+      await client.refreshToken();
+      await expire();
 
-      // Okta response without refresh_token field
-      const oktaResponse1 = makeOktaRefreshResponse('tok2');
-      oktaResponse1.data.expires_in = 1;
-      mockAxiosPost.mockResolvedValueOnce(oktaResponse1);
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('tok3'));
       await client.refreshToken();
 
-      // Wait for expiration again
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Third call should still use the original refresh token
-      mockAxiosPost.mockResolvedValueOnce(makeOktaRefreshResponse('tok3'));
-      await client.refreshToken();
-
-      expect(mockAxiosPost).toHaveBeenLastCalledWith(
-        expect.stringContaining('token'),
-        expect.objectContaining({
-          refresh_token: 'original-refresh',
-        }),
-        expect.any(Object),
-      );
+      expect(mockNoAuthPost).toHaveBeenLastCalledWith(...refreshCall('original-refresh'));
     });
   });
 
@@ -294,41 +263,31 @@ describe('Auth flow integration', () => {
   // Refresh fallback
   // -----------------------------------------------------------------------
   describe('refresh fallback', () => {
-    test('falls back to assistedLogin when Okta refresh fails', async () => {
-      // Initial login with short expiration
-      const loginResponse = makeLoginResponse('token1', 'refresh1');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('falls back to assistedLogin when refresh throws', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('token1', 'refresh1'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Okta fails, assistedLogin should be the fallback
-      mockAxiosPost.mockRejectedValueOnce(new Error('Okta unavailable'));
+      mockNoAuthPost.mockRejectedValueOnce(new Error('network down'));
       mockNoAuthPost.mockResolvedValueOnce(makeLoginResponse('token2', 'refresh2'));
-
       await client.refreshToken();
 
-      // Both paths were attempted
-      expect(mockAxiosPost).toHaveBeenCalledTimes(1);
-      expect(mockNoAuthPost).toHaveBeenCalledTimes(2); // initial + fallback
+      expect(mockNoAuthPost).toHaveBeenCalledTimes(3); // login, refresh, fallback login
+      expect(mockNoAuthPost).toHaveBeenLastCalledWith('', expect.objectContaining({
+        query: expect.stringContaining('assistedLogin'),
+      }));
     });
 
-    test('uses assistedLogin token after fallback', async () => {
-      const loginResponse = makeLoginResponse('token1', 'refresh1');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+    test('falls back to assistedLogin when Carrier rejects the refresh token', async () => {
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('token1', 'refresh1'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      mockAxiosPost.mockRejectedValueOnce(new Error('Okta fail'));
+      mockNoAuthPost.mockResolvedValueOnce({
+        data: { data: { fetchAccessToken: { success: false, errorMessage: 'invalid_grant', data: null } } },
+      });
       mockNoAuthPost.mockResolvedValueOnce(makeLoginResponse('fallback-token', 'fallback-refresh'));
       await client.refreshToken();
 
@@ -338,37 +297,20 @@ describe('Auth flow integration', () => {
     });
 
     test('subsequent refresh uses new refresh token from fallback', async () => {
-      const loginResponse = makeLoginResponse('token1', 'refresh1');
-      loginResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(loginResponse);
-
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('token1', 'refresh1'));
       const client = new InfinityGraphQLClient('user', 'pass', mockLogger() as any);
       await client.refreshToken();
+      await expire();
 
-      // Wait for expiration
-      await new Promise(resolve => setTimeout(resolve, 10));
+      mockNoAuthPost.mockRejectedValueOnce(new Error('refresh failed'));
+      mockNoAuthPost.mockResolvedValueOnce(expiringLogin('token2', 'fallback-refresh'));
+      await client.refreshToken();
+      await expire();
 
-      // Okta fails, fallback provides new refresh token
-      mockAxiosPost.mockRejectedValueOnce(new Error('Okta fail'));
-      const fallbackResponse = makeLoginResponse('token2', 'fallback-refresh');
-      fallbackResponse.data.data.assistedLogin.data.expires_in = 1;
-      mockNoAuthPost.mockResolvedValueOnce(fallbackResponse);
+      mockNoAuthPost.mockResolvedValueOnce(makeRefreshResponse('token3'));
       await client.refreshToken();
 
-      // Wait for expiration again
-      await new Promise(resolve => setTimeout(resolve, 10));
-
-      // Next refresh should try Okta with the fallback refresh token
-      mockAxiosPost.mockResolvedValueOnce(makeOktaRefreshResponse('token3'));
-      await client.refreshToken();
-
-      expect(mockAxiosPost).toHaveBeenLastCalledWith(
-        expect.stringContaining('token'),
-        expect.objectContaining({
-          refresh_token: 'fallback-refresh',
-        }),
-        expect.any(Object),
-      );
+      expect(mockNoAuthPost).toHaveBeenLastCalledWith(...refreshCall('fallback-refresh'));
     });
   });
 
