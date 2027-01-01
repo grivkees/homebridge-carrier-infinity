@@ -703,13 +703,22 @@ interface PendingChange {
   // API values of the changed fields just before the first send. Used to tell
   // "not applied yet" (still the old value) from "changed elsewhere".
   baseline?: Record<string, unknown>;
+  // Config etag when this change was sent (updated when our own pending changes
+  // land). A different etag with no pending change landing means the config was
+  // modified elsewhere (e.g. applied and then reverted at the thermostat).
+  baselineEtag?: string;
+  // Earlier in-flight values for the same key that we sent and superseded.
+  // Seeing one of them land counts as pending, not "set elsewhere".
+  priorValues?: Record<string, unknown[]>;
+  // Epoch ms when a timed hold (otmr) expires; do not re-send after this time.
+  holdEndAt?: number;
   createdAt: number;
   firstSentAt: number;
   lastSentAt: number;
   sends: number;
 }
 
-type ChangeState = 'landed' | 'pending' | 'overridden';
+type ChangeState = 'landed' | 'pending' | 'pending_prior' | 'overridden';
 
 /**
  * System Config Model (Writable) - GraphQL Version
@@ -774,11 +783,13 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
     const write_lock = this.writeLock;
     write_lock.cancel();
 
+    let owned: ConfigMutationGraphQL[] = [];
     try {
       await write_lock.runExclusive(async () => {
         if (this.mutations.length === 0) {
           return;
         }
+        owned = this.mutations.splice(0);
 
         // Fetch fresh config to ensure we don't overwrite other data. The
         // displayed config also includes changes that are still pending, so a
@@ -788,18 +799,33 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
         const localConfig = JSON.parse(JSON.stringify(this.unified.getConfig()));
         const status = this.unified.getStatus();
 
-        while (this.mutations.length > 0) {
-          const mutation = this.mutations[0];
-          const input = mutation(localConfig, status);
-          const baseline = this.captureBaseline(input, raw);
-          await this.executeMutation(input);
-          this.mutations.shift();
-          this.applyMutationToLocalConfig(input, localConfig);
-          const now = Date.now();
-          this.pending = this.pending.filter(p => p.queuedMutation !== mutation);
-          this.trackPending({
-            input, baseline, key: this.changeKey(input), createdAt: now, firstSentAt: now, lastSentAt: now, sends: 1,
-          });
+        for (const mutation of owned) {
+          try {
+            const input = mutation(localConfig, status);
+            const baseline = this.captureBaseline(input, raw);
+            await this.executeMutation(input);
+            this.applyMutationToLocalConfig(input, localConfig);
+            const now = Date.now();
+            const queued = this.pending.find(p => p.queuedMutation === mutation);
+            const createdAt = queued ? queued.createdAt : now;
+            this.pending = this.pending.filter(p => p.queuedMutation !== mutation);
+            this.trackPending({
+              input,
+              baseline,
+              baselineEtag: raw.etag,
+              priorValues: queued?.priorValues,
+              holdEndAt: SystemConfigModelGraphQL.computeHoldEndAt(input, createdAt),
+              key: this.changeKey(input),
+              createdAt,
+              firstSentAt: now,
+              lastSentAt: now,
+              sends: 1,
+            });
+          } catch (e) {
+            const errorMessage = Axios.isAxiosError(e) ? (e as AxiosError).message : String(e);
+            this.log.error('Failed to push updates: ', errorMessage);
+            this.pending = this.pending.filter(p => p.queuedMutation !== mutation);
+          }
         }
 
         this.log.info('... pushing changes complete.');
@@ -814,11 +840,11 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
         const errorMessage = Axios.isAxiosError(e) ? (e as AxiosError).message : String(e);
         this.log.error('Failed to push updates: ', errorMessage);
       }
-      // Drop the mutations that were not sent and stop showing them. Left in
-      // the queue, they would also block fetch() indefinitely.
-      const unsent = new Set(this.mutations);
-      this.mutations = [];
-      this.pending = this.pending.filter(p => !p.queuedMutation || !unsent.has(p.queuedMutation));
+      // Drop only the mutations this push owned so newly queued ones survive.
+      if (owned.length > 0) {
+        const ownedSet = new Set(owned);
+        this.pending = this.pending.filter(p => !p.queuedMutation || !ownedSet.has(p.queuedMutation));
+      }
     }
 
     this.unified.refreshOverlay();
@@ -855,9 +881,72 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
   }
 
   // Add a pending change, replacing any older one for the same settings.
+  // If replacing an earlier sent change (or a queued change that replaced one),
+  // remember its sent values so if that earlier write lands on the API it
+  // counts as pending, not "set elsewhere".
   private trackPending(change: PendingChange): void {
+    const existing = this.pending.find(p => p.key === change.key);
+    if (existing) {
+      const prior: Record<string, unknown[]> = {};
+      const addAll = (source?: Record<string, unknown[]>) => {
+        if (!source) {
+          return;
+        }
+        for (const [k, vals] of Object.entries(source)) {
+          prior[k] = prior[k] || [];
+          prior[k].push(...vals);
+        }
+      };
+      addAll(existing.priorValues);
+      addAll(change.priorValues);
+      if (existing.baseline !== undefined) {
+        for (const [k, val] of Object.entries(existing.input)) {
+          if (!SystemConfigModelGraphQL.MUTATION_META_KEYS.has(k) && val !== undefined) {
+            prior[k] = prior[k] || [];
+            prior[k].push(JSON.parse(JSON.stringify(val)));
+          }
+        }
+      }
+      if (Object.keys(prior).length > 0) {
+        change.priorValues = prior;
+      }
+    }
     this.pending = this.pending.filter(p => p.key !== change.key);
     this.pending.push(change);
+  }
+
+  private isRetryable(input: MutationInput): boolean {
+    // Never re-send turning the system off: if it landed and someone turned
+    // heat/cool back on at the thermostat, re-sending would turn it off again.
+    if ('mode' in input && input.mode === 'off') {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Compute the local epoch timestamp when a timed hold (otmr = "HH:MM") ends,
+   * relative to when the change was created. Returns undefined if not a timed hold.
+   */
+  static computeHoldEndAt(input: MutationInput, createdAt: number): number | undefined {
+    if (!('otmr' in input) || !input.otmr || input.hold === STATUS.OFF) {
+      return undefined;
+    }
+    const match = /^(\d{1,2}):(\d{1,2})$/.exec(String(input.otmr));
+    if (!match) {
+      return undefined;
+    }
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    if (hours > 23 || minutes > 59) {
+      return undefined;
+    }
+    const end = new Date(createdAt);
+    end.setHours(hours, minutes, 0, 0);
+    if (end.getTime() <= createdAt) {
+      end.setDate(end.getDate() + 1);
+    }
+    return end.getTime();
   }
 
   private changeKey(input: MutationInput): string {
@@ -928,6 +1017,9 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
         }
         await this.unified.forceFreshFetch();
         const raw = this.unified.getRawConfig();
+        const remaining: { change: PendingChange; state: 'pending' | 'pending_prior' }[] = [];
+        let anyLanded = false;
+
         for (const change of [...this.pending]) {
           if (change.baseline === undefined) {
             continue;  // queued, not sent yet
@@ -936,6 +1028,7 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
           const age = Math.round((now - change.firstSentAt) / 1000);
           const state = this.changeState(change, raw);
           if (state === 'landed') {
+            anyLanded = true;
             this.dropPending(change);
             if (change.sends > 1) {
               this.log.info(`Change confirmed by the Carrier API after ${age}s and ${change.sends} sends.`);
@@ -948,7 +1041,52 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
               `A different value was set elsewhere (thermostat or Carrier app) ${age}s after this change;` +
               ` not re-sending it: ${this.describeInput(change.input)}`,
             );
-          } else if (now - change.lastSentAt >= SystemConfigModelGraphQL.RESEND_AFTER_MS) {
+          } else {
+            if (state === 'pending_prior' && raw.etag) {
+              change.baselineEtag = raw.etag;
+            }
+            remaining.push({ change, state });
+          }
+        }
+
+        for (const { change, state } of remaining) {
+          const now = Date.now();
+          const age = Math.round((now - change.firstSentAt) / 1000);
+          if (anyLanded && raw.etag) {
+            // One of our own pending changes landed in this round, which explains the etag change.
+            change.baselineEtag = raw.etag;
+          } else if (state === 'pending' && change.baselineEtag && raw.etag && raw.etag !== change.baselineEtag) {
+            // Config etag changed while none of our pending changes landed: the change may have
+            // landed and been reverted at the thermostat (e.g. cancelled hold or mode change).
+            this.dropPending(change);
+            this.log.warn(
+              `The thermostat config changed elsewhere ${age}s after this change;` +
+              ` not re-sending it: ${this.describeInput(change.input)}`,
+            );
+            continue;
+          }
+
+          if (change.holdEndAt !== undefined && now >= change.holdEndAt) {
+            this.dropPending(change);
+            this.log.warn(
+              `Hold end time has passed ${age}s after this change;` +
+              ` not re-sending it: ${this.describeInput(change.input)}`,
+            );
+            continue;
+          }
+
+          if (!this.isRetryable(change.input)) {
+            if (now - change.lastSentAt >= SystemConfigModelGraphQL.GIVE_UP_AFTER_MS) {
+              this.dropPending(change);
+              this.log.warn(
+                `The Carrier API did not confirm a change after ${age}s;` +
+                ` not re-sending it: ${this.describeInput(change.input)}`,
+              );
+            }
+            continue;
+          }
+
+          if (now - change.lastSentAt >= SystemConfigModelGraphQL.RESEND_AFTER_MS) {
             if (change.sends < SystemConfigModelGraphQL.MAX_SENDS) {
               change.sends++;
               this.log.warn(
@@ -988,35 +1126,50 @@ export class SystemConfigModelGraphQL extends SystemConfigModelReadOnlyGraphQL {
       return 'overridden';
     }
     const baseline = change.baseline || {};
+    const priorValues = change.priorValues || {};
     let landed = true;
+    let matchedPrior = false;
     for (const [key, expected] of Object.entries(change.input)) {
       if (SystemConfigModelGraphQL.MUTATION_META_KEYS.has(key) || expected === undefined) {
         continue;
       }
-      const pairs: [unknown, unknown, unknown][] = [];
+      const fieldMatch = (exp: unknown, actual: unknown) =>
+        this.valuesMatch(exp, actual) || (key === 'otmr' && SystemConfigModelGraphQL.otmrMatches(exp, actual));
+
+      const pairs: [unknown, unknown, unknown, unknown[]][] = [];
       if (typeof expected === 'object' && expected !== null) {
         // Nested objects (e.g. humidityHome): check each sub-field
         const actualObj = (target[key] || {}) as Record<string, unknown>;
         const baseObj = (baseline[key] || {}) as Record<string, unknown>;
+        const priorObjs = (priorValues[key] || []) as Record<string, unknown>[];
         for (const [subKey, subExpected] of Object.entries(expected as Record<string, unknown>)) {
           if (subExpected !== undefined) {
-            pairs.push([subExpected, actualObj[subKey], baseObj[subKey]]);
+            pairs.push([subExpected, actualObj[subKey], baseObj[subKey], priorObjs.map(o => o?.[subKey])]);
           }
         }
       } else {
-        pairs.push([expected, target[key], baseline[key]]);
+        pairs.push([expected, target[key], baseline[key], priorValues[key] || []]);
       }
-      for (const [exp, actual, base] of pairs) {
-        if (this.valuesMatch(exp, actual) || (key === 'otmr' && SystemConfigModelGraphQL.otmrMatches(exp, actual))) {
+      for (const [exp, actual, base, priors] of pairs) {
+        if (fieldMatch(exp, actual)) {
           continue;
         }
-        if (!this.valuesMatch(base, actual)) {
-          return 'overridden';
+        if (fieldMatch(base, actual)) {
+          landed = false;
+          continue;
         }
-        landed = false;
+        if (priors.some(p => fieldMatch(p, actual))) {
+          landed = false;
+          matchedPrior = true;
+          continue;
+        }
+        return 'overridden';
       }
     }
-    return landed ? 'landed' : 'pending';
+    if (landed) {
+      return 'landed';
+    }
+    return matchedPrior ? 'pending_prior' : 'pending';
   }
 
   /**

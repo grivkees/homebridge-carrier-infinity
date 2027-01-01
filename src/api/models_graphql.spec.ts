@@ -1374,7 +1374,7 @@ describe('pending changes', () => {
   test('a failed push drops unsent changes so fetches are not blocked', async () => {
     const { model, client, logged } = setup();
     await model.config.fetch();
-    client.mutate.mockRejectedValueOnce(new Error('network down'));
+    client.mutate.mockRejectedValue(new Error('network down'));
 
     await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
     await flushPush();
@@ -1411,8 +1411,9 @@ describe('pending changes', () => {
     expect(client.mutate).toHaveBeenCalledTimes(4);
     expect(model.config.pending).toHaveLength(4);
 
-    // Only zone 2 lands.
+    // Only zone 2 lands (and bumps the config etag).
     setRemote(r => {
+      r.infinitySystems[0].config.etag = 'etag-zone2-landed';
       const z2 = r.infinitySystems[0].config.zones[1];
       z2.activities.find((a: any) => a.type === ACTIVITY.MANUAL).htsp = '69';
       z2.hold = STATUS.ON;
@@ -1424,5 +1425,142 @@ describe('pending changes', () => {
     const resent = client.mutate.mock.calls.slice(4).map((c: any[]) => c[1].input.zoneId);
     expect(resent.length).toBeGreaterThan(0);
     expect(resent.every((z: string) => z === '1')).toBe(true);
+  });
+
+  test('mode=off is never re-sent if the API still shows the previous mode', async () => {
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setMode('off');
+    await flushPush();
+    expect(client.mutate).toHaveBeenCalledTimes(1);
+
+    // Even if heat was turned back on at the thermostat (matching baseline),
+    // mode=off must not be re-sent.
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(client.mutate).toHaveBeenCalledTimes(1);
+    expect(model.config.pending).toHaveLength(0);
+    expect(logged('warn', 'not re-sending')).toBe(true);
+  });
+
+  test('a hold cancelled at the thermostat (config etag changed) is not re-sent', async () => {
+    const { model, client, setRemote, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityHold('1', ACTIVITY.HOME, '16:00');
+    await flushPush();
+    expect(client.mutate).toHaveBeenCalledTimes(1);
+
+    // Hold landed and was cancelled at the thermostat between checks: fields match
+    // baseline (hold=off) again, but the config etag changed.
+    setRemote(r => {
+      r.infinitySystems[0].config.etag = 'etag-after-cancel';
+    });
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+
+    expect(client.mutate).toHaveBeenCalledTimes(1);
+    expect(model.config.pending).toHaveLength(0);
+    expect(logged('warn', 'config changed elsewhere')).toBe(true);
+  });
+
+  test('a timed hold whose end time has passed is not re-sent', async () => {
+    jest.setSystemTime(new Date(2026, 11, 31, 18, 29, 0));
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityHold('1', ACTIVITY.HOME, '18:30');
+    await flushPush(); // 18:29:02
+    expect(client.mutate).toHaveBeenCalledTimes(1);
+
+    // Advance past 18:30 — even if the hold never landed, re-sending otmr=18:30
+    // after 18:30 could make the API schedule a 24-hour hold for tomorrow.
+    await jest.advanceTimersByTimeAsync(5 * 60 * 1000); // 18:34:02
+    // At most one retry before 18:30:00 (at 18:29:32), none after 18:30:00.
+    expect(client.mutate.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(model.config.pending).toHaveLength(0);
+    expect(logged('warn', 'Hold end time has passed')).toBe(true);
+  });
+
+  test('a timed hold that crosses midnight still retries before its end time', async () => {
+    jest.setSystemTime(new Date(2026, 11, 31, 23, 30, 0));
+    const { model, client } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityHold('1', ACTIVITY.HOME, '06:00');
+    await flushPush();
+    await jest.advanceTimersByTimeAsync(30000);
+
+    expect(client.mutate).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failed zone 1 write does not drop zone 2 in the same batch', async () => {
+    const { model, client, logged } = setup();
+    await model.config.fetch();
+    // Fail zone 1's two mutations, succeed for zone 2.
+    client.mutate
+      .mockRejectedValueOnce(new Error('zone 1 failed'))
+      .mockRejectedValueOnce(new Error('zone 1 hold failed'));
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await model.config.setZoneActivityManualHold('2', null, 69, '16:00');
+    await flushPush();
+
+    expect(logged('error', 'Failed to push updates')).toBe(true);
+    const sentZones = client.mutate.mock.calls.map((c: any[]) => c[1].input.zoneId);
+    expect(sentZones).toEqual(['1', '1', '2', '2']);
+    expect(model.config.pending.map(p => (p.input as any).zoneId)).toEqual(['2', '2']);
+  });
+
+  test('a failed push does not drop mutations queued while it was running', async () => {
+    const { model, client } = setup();
+    await model.config.fetch();
+
+    let rejectFetch!: (err: Error) => void;
+    const pendingFetch = new Promise<any>((_resolve, reject) => {
+      rejectFetch = reject;
+    });
+    client.query.mockReturnValueOnce(pendingFetch);
+
+    await model.config.setZoneActivityHold('1', ACTIVITY.HOME, '16:00');
+    // Start the push (passes the 2s batch delay and enters forceFreshFetch).
+    await flushPush();
+
+    // Queue zone 2 while zone 1's push is still awaiting forceFreshFetch.
+    await model.config.setZoneActivityHold('2', ACTIVITY.AWAY, '16:00');
+    rejectFetch(new Error('transient fetch error'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Zone 2's push now runs and sends zone 2.
+    await flushPush();
+    const sentZones = client.mutate.mock.calls.map((c: any[]) => c[1].input.zoneId);
+    expect(sentZones).toEqual(['2']);
+  });
+
+  test('when an earlier in-flight value lands before a newer one, the newer change still retries', async () => {
+    const { model, client, applyManualHold, setRemote, activitySends, logged } = setup();
+    await model.config.fetch();
+
+    await model.config.setZoneActivityManualHold('1', null, 70, '16:00');
+    await flushPush();
+    await model.config.setZoneActivityManualHold('1', null, 72, '16:00');
+    await flushPush();
+
+    // Our own earlier value (70) lands first and bumps etag.
+    setRemote(r => {
+      r.infinitySystems[0].config.etag = 'etag-70-landed';
+    });
+    applyManualHold('70');
+    await jest.advanceTimersByTimeAsync(30000);
+
+    // 72 must NOT be treated as "set elsewhere" and must be re-sent.
+    expect(logged('warn', 'set elsewhere')).toBe(false);
+    expect(logged('warn', 'config changed elsewhere')).toBe(false);
+    expect(activitySends().map((i: any) => i.htsp)).toEqual(['70.0', '72.0', '72.0']);
+
+    // Once 72 lands, it is confirmed.
+    applyManualHold('72');
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(model.config.pending).toHaveLength(0);
   });
 });

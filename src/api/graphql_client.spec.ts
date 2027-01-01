@@ -88,6 +88,15 @@ describe('InfinityGraphQLClient', () => {
     test('registers request interceptor for Bearer token', () => {
       expect(mockRequestInterceptorUse).toHaveBeenCalledTimes(1);
     });
+
+    test('configures a request timeout on both Axios instances', () => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const axiosMock = require('axios').default;
+      expect(axiosMock.create).toHaveBeenCalledWith(
+        expect.objectContaining({ timeout: InfinityGraphQLClient.REQUEST_TIMEOUT_MS }),
+      );
+      expect(axiosMock.create).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('refreshToken / forceRefreshToken', () => {
