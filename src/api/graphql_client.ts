@@ -33,6 +33,8 @@ import { Retryable, BackOffPolicy } from 'typescript-retry-decorator';
  * no custom certificates, no activation endpoint.
  */
 export class InfinityGraphQLClient {
+  static readonly REQUEST_TIMEOUT_MS = 30 * 1000;
+
   private access_token = '';
   private refresh_token = '';
   private token_type = 'Bearer';
@@ -50,6 +52,7 @@ export class InfinityGraphQLClient {
     // Create authenticated Axios instance (for GraphQL queries after login)
     this.axios = Axios.create({
       baseURL: INFINITY_GRAPHQL_ENDPOINT,
+      timeout: InfinityGraphQLClient.REQUEST_TIMEOUT_MS,
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
@@ -59,6 +62,7 @@ export class InfinityGraphQLClient {
     // Create no-auth Axios instance (for login mutation)
     this.axiosNoAuth = Axios.create({
       baseURL: INFINITY_GRAPHQL_NO_AUTH_ENDPOINT,
+      timeout: InfinityGraphQLClient.REQUEST_TIMEOUT_MS,
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
@@ -202,6 +206,7 @@ export class InfinityGraphQLClient {
         scope: 'offline_access',
       },
       {
+        timeout: InfinityGraphQLClient.REQUEST_TIMEOUT_MS,
         headers: {
           'Content-Type': 'application/json',
         },
